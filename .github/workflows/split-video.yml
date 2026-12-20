@@ -39,18 +39,23 @@ jobs:
         if: always()
         run: |
           src=""
-          for f in media/source.*; do [ -f "$f" ] && src="$f" && break; done
-          if [ -z "$src" ]; then echo "no source, nothing to split"; exit 0; fi
+          for f in media/source.mp4 media/source.mkv media/source.webm; do
+            if [ -f "$f" ]; then src="$f"; break; fi
+          done
+          if [ -z "$src" ]; then echo "no source file"; exit 0; fi
           echo "source: $src"
-          ffprobe -v error -show_entries format=duration,size -of default=nw=1 "$src" || true
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 "$src" | tee media/split.log
           ffmpeg -y -hide_banner -loglevel warning -i "$src" \
             -map 0:v:0 -map 0:a:0? \
             -c:v libx264 -preset veryfast -crf 30 -pix_fmt yuv420p \
             -c:a aac -b:a 96k -ac 2 \
             -force_key_frames "expr:gte(t,n_forced*60)" \
             -f segment -segment_time 60 -reset_timestamps 1 \
-            -segment_format mp4 "media/part_%03d.mp4" || true
-          rm -f "$src"
+            -segment_format mp4 "media/part_%03d.mp4" >> media/split.log 2>&1 || true
+          echo "parts produced: $(ls media/part_*.mp4 2>/dev/null | wc -l)" | tee -a media/split.log
+          ffprobe -v error -show_entries format=duration -of csv=p=0 media/part_001.mp4 2>&1 | tee -a media/split.log || true
+          if [ "$(ls media/part_*.mp4 2>/dev/null | wc -l)" -ge 20 ]; then rm -f "$src"; fi
+          rm -f media/source.mp4.dl.* media/*.part
           ls -la media
           du -sh media
 

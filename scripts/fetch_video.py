@@ -61,13 +61,25 @@ def http(url, data=None, headers=None, timeout=30):
     return urllib.request.urlopen(req, timeout=timeout, context=CTX)
 
 
-def fetch_bytes(url, headers=None, timeout=30):
-    with http(url, headers=headers, timeout=timeout) as resp:
+def fetch_bytes(url, headers=None, timeout=30, data=None):
+    with http(url, data=data, headers=headers, timeout=timeout) as resp:
         return resp.read()
 
 
 def fetch_json(url, data=None, headers=None, timeout=30):
-    return json.loads(fetch_bytes(url, data=data, headers=headers, timeout=timeout).decode("utf-8", "replace"))
+    return json.loads(fetch_bytes(url, headers=headers, timeout=timeout, data=data).decode("utf-8", "replace"))
+
+
+def duration_of(path):
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=120,
+        )
+        return float(res.stdout.strip() or 0)
+    except Exception:  # noqa: BLE001
+        return 0.0
 
 
 def valid(path):
@@ -297,9 +309,9 @@ def stage_proxies():
         return False
     log("  probing proxies in parallel ...")
     good = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
         futures = {pool.submit(probe, p): p for p in proxies}
-        for fut in concurrent.futures.as_completed(futures, timeout=None):
+        for fut in concurrent.futures.as_completed(futures):
             try:
                 res = fut.result()
             except Exception:  # noqa: BLE001
@@ -307,32 +319,51 @@ def stage_proxies():
             if res:
                 good.append(res)
                 log(f"  working proxy: {res}")
-                if len(good) >= 3:
+                if len(good) >= 6:
                     break
     log("  usable proxies:", good)
+    if not good:
+        return False
+
     for proxy in good:
+        if time_left() < 240:
+            break
+        for stale in os.listdir("media"):
+            if stale.startswith("source.mp4.dl.") or stale.endswith(".part"):
+                try:
+                    os.remove(os.path.join("media", stale))
+                except OSError:
+                    pass
         cmd = [
             "yt-dlp", "--no-playlist", "--no-warnings",
-            "--socket-timeout", "15", "--retries", "2",
-            "-f", "bv*[height<=480]+ba/b[height<=480]/b",
-            "--merge-output-format", "mp4",
+            "--socket-timeout", "20", "--retries", "3", "--fragment-retries", "5",
+            "-f", "b[height<=480]/b[height<=720]/b",
             "--proxy", proxy,
             "-o", OUT + ".dl.%(ext)s",
             f"https://www.youtube.com/watch?v={VIDEO_ID}",
         ]
         log("  downloading via", proxy)
+        t0 = time.time()
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1500)
-            log("   exit", res.returncode, res.stderr.strip()[-300:])
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1400)
+            log("   exit", res.returncode, "in", int(time.time() - t0), "s")
+            if res.returncode != 0:
+                log("   stderr:", res.stderr.strip().splitlines()[-1][:250] if res.stderr.strip() else "")
         except subprocess.TimeoutExpired:
             log("   timeout")
         for cand in sorted(os.listdir("media")):
-            if cand.startswith("source.mp4.dl."):
-                path = os.path.join("media", cand)
-                if valid(path):
-                    os.replace(path, OUT)
-                    return True
-                os.remove(path)
+            if not cand.startswith("source.mp4.dl."):
+                continue
+            path = os.path.join("media", cand)
+            dur = duration_of(path)
+            size = os.path.getsize(path)
+            log(f"   candidate {cand}: {size} bytes, {dur:.1f}s")
+            if valid(path) and dur >= 1500:
+                os.replace(path, OUT)
+                log(f"  PROXY OK via {proxy} ({size} bytes, {dur:.1f}s)")
+                return True
+            os.remove(path)
+        log("   this proxy did not give a complete file, trying next")
     return False
 
 
