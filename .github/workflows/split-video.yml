@@ -23,38 +23,42 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install yt-dlp + deno (JS runtime)
+      - name: Install yt-dlp, deno and PO-token provider
         run: |
-          python3 -m pip install --upgrade --quiet yt-dlp
+          mkdir -p media
+          python3 -m pip install --upgrade --quiet yt-dlp bgutil-ytdlp-pot-provider
           curl -fsSL https://deno.land/install.sh | sh -s -- -y >/dev/null 2>&1 || true
           if [ -x "$HOME/.deno/bin/deno" ]; then echo "$HOME/.deno/bin" >> "$GITHUB_PATH"; fi
           yt-dlp --version
           ffmpeg -version | head -1
-          "$HOME/.deno/bin/deno" --version || echo "deno missing"
+          node --version
+          {
+            echo "=== provider setup ==="
+            git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/potprov
+            cd /tmp/potprov/server
+            npm install --no-audit --no-fund --loglevel=error
+            npm run build --if-present
+            ls build 2>/dev/null | head
+            nohup node build/main.js --port 4416 > /tmp/pot.log 2>&1 &
+            sleep 8
+            curl -s --max-time 10 http://127.0.0.1:4416/ping || echo "ping failed"
+            echo
+            tail -20 /tmp/pot.log
+          } > media/pot.log 2>&1 || true
+          tail -30 media/pot.log
 
-      - name: Probe formats
-        continue-on-error: true
-        run: |
-          mkdir -p media
-          URL="https://www.youtube.com/watch?v=VhU8FDwmXJE"
-          { echo "### yt-dlp -F (defaults, deno present)"
-            yt-dlp --no-playlist -F "$URL"
-            echo "### yt-dlp -F (web_safari + deno)"
-            yt-dlp --no-playlist --extractor-args "youtube:player_client=web_safari" -F "$URL"
-          } > media/probe.log 2>&1 || true
-          tail -50 media/probe.log
-
-      - name: Download source video (yt-dlp, client fallbacks)
+      - name: Download source video (PO token provider + client fallbacks)
         continue-on-error: true
         run: |
           URL="https://www.youtube.com/watch?v=VhU8FDwmXJE"
           FMT="bv*[height<=480]+ba/b[height<=480]/bv*+ba/b"
+          POT="--extractor-args youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
           : > media/download.log
           for ARGS in \
-            "" \
-            "--extractor-args youtube:player_client=web_safari" \
-            "--extractor-args youtube:player_client=tv" \
-            "--extractor-args youtube:player_client=default,tv,web_safari" \
+            "$POT --extractor-args youtube:player_client=web" \
+            "$POT --extractor-args youtube:player_client=web_safari" \
+            "$POT --extractor-args youtube:player_client=tv" \
+            "$POT" \
             "--extractor-args youtube:player_client=android_vr" ; do
             echo "=== attempt: [$ARGS] ===" >> media/download.log
             if yt-dlp --no-playlist --no-warnings -f "$FMT" --merge-output-format mp4 \
@@ -66,25 +70,42 @@ jobs:
           done
           ls -la media >> media/download.log 2>&1 || true
 
-      - name: Fallback via Invidious proxy
+      - name: Fallback via Piped API
         if: hashFiles('media/source.*') == ''
         continue-on-error: true
         run: |
           ID="VhU8FDwmXJE"
-          echo "=== invidious fallback ===" >> media/download.log
-          for HOST in inv.nadeko.net yewtu.be invidious.nerdvpn.de iv.melmac.space invidious.f5.si; do
-            for ITAG in 18 22; do
-              echo "--- $HOST itag=$ITAG" >> media/download.log
-              if curl -fsSL --max-time 900 -o media/source.mp4 \
-                   "https://$HOST/latest_version?id=$ID&itag=$ITAG" >> media/download.log 2>&1 ; then
+          echo "=== piped fallback ===" >> media/download.log
+          for HOST in pipedapi.kavin.rocks pipedapi.adminforge.de api.piped.private.coffee pipedapi.reallyaweso.me pipedapi.leptons.xyz; do
+            echo "--- $HOST" >> media/download.log
+            curl -s --max-time 40 "https://$HOST/streams/$ID" -o /tmp/piped.json || true
+            python3 - <<'PY' >> media/download.log 2>&1 || true
+          import json
+          try:
+              d = json.load(open('/tmp/piped.json'))
+          except Exception as e:
+              print('parse error', e); raise SystemExit
+          if not isinstance(d, dict):
+              print('bad response'); raise SystemExit
+          vs = d.get('videoStreams') or []
+          vs = [v for v in vs if v.get('videoOnly') is False and v.get('url')]
+          vs.sort(key=lambda v: v.get('height') or 0)
+          for v in vs:
+              print('STREAM', v.get('quality'), v.get('mimeType'), len(v['url']))
+              open('/tmp/piped_url.txt','w').write(v['url'] + '\n' + str(v.get('height')))
+              break
+          PY
+            if [ -s /tmp/piped_url.txt ]; then
+              url=$(head -1 /tmp/piped_url.txt)
+              if curl -fsSL --max-time 1200 -o media/source.mp4 "$url" >> media/download.log 2>&1 ; then
                 SZ=$(stat -c%s media/source.mp4 2>/dev/null || echo 0)
                 echo "size=$SZ" >> media/download.log
-                if [ "$SZ" -gt 2000000 ]; then echo "OK $HOST itag=$ITAG" >> media/download.log; exit 0; fi
+                if [ "$SZ" -gt 2000000 ]; then echo "OK piped $HOST" >> media/download.log; exit 0; fi
               fi
               rm -f media/source.mp4
-            done
+            fi
           done
-          echo "invidious fallback exhausted" >> media/download.log
+          echo "piped fallback exhausted" >> media/download.log
 
       - name: Split into exact 1-minute parts
         if: hashFiles('media/source.*') != ''
@@ -99,9 +120,7 @@ jobs:
             -c:a aac -b:a 96k -ac 2 \
             -force_key_frames "expr:gte(t,n_forced*60)" \
             -f segment -segment_time 60 -reset_timestamps 1 \
-            -segment_format mp4 "part_%03d.mp4" || { rm -f part_*.mp4; ffmpeg -y -hide_banner -loglevel warning -i "$src" \
-            -c:v libx264 -preset veryfast -crf 30 -pix_fmt yuv420p -c:a aac -b:a 96k -ac 2 \
-            -force_key_frames "expr:gte(t,n_forced*60)" -f segment -segment_time 60 -reset_timestamps 1 "part_%03d.mp4"; }
+            -segment_format mp4 "part_%03d.mp4" || true
           rm -f "$src"
           ls -la
           du -sh .
