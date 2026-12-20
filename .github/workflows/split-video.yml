@@ -23,23 +23,28 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install yt-dlp
+      - name: Install yt-dlp + deno (JS runtime)
         run: |
           python3 -m pip install --upgrade --quiet yt-dlp
+          curl -fsSL https://deno.land/install.sh | sh -s -- -y >/dev/null 2>&1 || true
+          if [ -x "$HOME/.deno/bin/deno" ]; then echo "$HOME/.deno/bin" >> "$GITHUB_PATH"; fi
           yt-dlp --version
           ffmpeg -version | head -1
+          "$HOME/.deno/bin/deno" --version || echo "deno missing"
 
       - name: Probe formats
         continue-on-error: true
         run: |
           mkdir -p media
           URL="https://www.youtube.com/watch?v=VhU8FDwmXJE"
-          { echo "### yt-dlp -F (default client)"; yt-dlp --no-playlist -F "$URL" ;
-            echo "### yt-dlp -F (tv client)"; yt-dlp --no-playlist --extractor-args "youtube:player_client=tv" -F "$URL" ;
+          { echo "### yt-dlp -F (defaults, deno present)"
+            yt-dlp --no-playlist -F "$URL"
+            echo "### yt-dlp -F (web_safari + deno)"
+            yt-dlp --no-playlist --extractor-args "youtube:player_client=web_safari" -F "$URL"
           } > media/probe.log 2>&1 || true
-          tail -40 media/probe.log
+          tail -50 media/probe.log
 
-      - name: Download source video (with client fallbacks)
+      - name: Download source video (yt-dlp, client fallbacks)
         continue-on-error: true
         run: |
           URL="https://www.youtube.com/watch?v=VhU8FDwmXJE"
@@ -47,11 +52,10 @@ jobs:
           : > media/download.log
           for ARGS in \
             "" \
+            "--extractor-args youtube:player_client=web_safari" \
             "--extractor-args youtube:player_client=tv" \
             "--extractor-args youtube:player_client=default,tv,web_safari" \
-            "--extractor-args youtube:player_client=android_vr" \
-            "--extractor-args youtube:player_client=mweb" \
-            "--extractor-args youtube:player_client=tv_embedded" ; do
+            "--extractor-args youtube:player_client=android_vr" ; do
             echo "=== attempt: [$ARGS] ===" >> media/download.log
             if yt-dlp --no-playlist --no-warnings -f "$FMT" --merge-output-format mp4 \
                  -o "media/source.%(ext)s" $ARGS "$URL" >> media/download.log 2>&1 ; then
@@ -62,19 +66,42 @@ jobs:
           done
           ls -la media >> media/download.log 2>&1 || true
 
+      - name: Fallback via Invidious proxy
+        if: hashFiles('media/source.*') == ''
+        continue-on-error: true
+        run: |
+          ID="VhU8FDwmXJE"
+          echo "=== invidious fallback ===" >> media/download.log
+          for HOST in inv.nadeko.net yewtu.be invidious.nerdvpn.de iv.melmac.space invidious.f5.si; do
+            for ITAG in 18 22; do
+              echo "--- $HOST itag=$ITAG" >> media/download.log
+              if curl -fsSL --max-time 900 -o media/source.mp4 \
+                   "https://$HOST/latest_version?id=$ID&itag=$ITAG" >> media/download.log 2>&1 ; then
+                SZ=$(stat -c%s media/source.mp4 2>/dev/null || echo 0)
+                echo "size=$SZ" >> media/download.log
+                if [ "$SZ" -gt 2000000 ]; then echo "OK $HOST itag=$ITAG" >> media/download.log; exit 0; fi
+              fi
+              rm -f media/source.mp4
+            done
+          done
+          echo "invidious fallback exhausted" >> media/download.log
+
       - name: Split into exact 1-minute parts
         if: hashFiles('media/source.*') != ''
         run: |
           cd media
           src=$(ls source.* | head -1)
           echo "source: $src"
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 "$src" || true
           ffmpeg -y -hide_banner -loglevel warning -i "$src" \
-            -map 0:v:0 -map 0:a:0 \
+            -map 0:v:0 -map 0:a:0? \
             -c:v libx264 -preset veryfast -crf 30 -pix_fmt yuv420p \
             -c:a aac -b:a 96k -ac 2 \
             -force_key_frames "expr:gte(t,n_forced*60)" \
             -f segment -segment_time 60 -reset_timestamps 1 \
-            -segment_format mp4 "part_%03d.mp4"
+            -segment_format mp4 "part_%03d.mp4" || { rm -f part_*.mp4; ffmpeg -y -hide_banner -loglevel warning -i "$src" \
+            -c:v libx264 -preset veryfast -crf 30 -pix_fmt yuv420p -c:a aac -b:a 96k -ac 2 \
+            -force_key_frames "expr:gte(t,n_forced*60)" -f segment -segment_time 60 -reset_timestamps 1 "part_%03d.mp4"; }
           rm -f "$src"
           ls -la
           du -sh .
