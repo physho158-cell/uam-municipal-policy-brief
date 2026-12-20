@@ -36,18 +36,21 @@ jobs:
             echo "=== provider setup ==="
             git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/potprov
             cd /tmp/potprov/server
-            npm install --no-audit --no-fund --loglevel=error
-            npm run build --if-present
+            npm install --no-audit --no-fund --loglevel=error || echo "npm install problems"
+            ls node_modules/.bin | grep -x tsc || echo "tsc binary missing"
+            npx tsc -p . 2>&1 | tail -5 || echo "tsc problems"
             ls build 2>/dev/null | head
             nohup node build/main.js --port 4416 > /tmp/pot.log 2>&1 &
-            sleep 8
+            sleep 10
             curl -s --max-time 10 http://127.0.0.1:4416/ping || echo "ping failed"
             echo
             tail -20 /tmp/pot.log
           } > media/pot.log 2>&1 || true
-          tail -30 media/pot.log
+          tail -40 media/pot.log
+          exit 0
 
       - name: Download source video (PO token provider + client fallbacks)
+        if: always() && !cancelled()
         continue-on-error: true
         run: |
           URL="https://www.youtube.com/watch?v=VhU8FDwmXJE"
