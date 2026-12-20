@@ -29,29 +29,41 @@ jobs:
           yt-dlp --version
           ffmpeg -version | head -1
 
-      - name: Download source video (with client fallbacks)
+      - name: Probe formats
+        continue-on-error: true
         run: |
           mkdir -p media
           URL="https://www.youtube.com/watch?v=VhU8FDwmXJE"
+          { echo "### yt-dlp -F (default client)"; yt-dlp --no-playlist -F "$URL" ;
+            echo "### yt-dlp -F (tv client)"; yt-dlp --no-playlist --extractor-args "youtube:player_client=tv" -F "$URL" ;
+          } > media/probe.log 2>&1 || true
+          tail -40 media/probe.log
+
+      - name: Download source video (with client fallbacks)
+        continue-on-error: true
+        run: |
+          URL="https://www.youtube.com/watch?v=VhU8FDwmXJE"
           FMT="bv*[height<=480]+ba/b[height<=480]/bv*+ba/b"
-          ok=0
+          : > media/download.log
           for ARGS in \
             "" \
+            "--extractor-args youtube:player_client=tv" \
             "--extractor-args youtube:player_client=default,tv,web_safari" \
             "--extractor-args youtube:player_client=android_vr" \
             "--extractor-args youtube:player_client=mweb" \
-            "--extractor-args youtube:player_client=ios" ; do
-            echo "=== trying: $ARGS ==="
+            "--extractor-args youtube:player_client=tv_embedded" ; do
+            echo "=== attempt: [$ARGS] ===" >> media/download.log
             if yt-dlp --no-playlist --no-warnings -f "$FMT" --merge-output-format mp4 \
-                 -o "media/source.%(ext)s" $ARGS "$URL" ; then
-              ok=1; break
+                 -o "media/source.%(ext)s" $ARGS "$URL" >> media/download.log 2>&1 ; then
+              echo "OK with [$ARGS]" >> media/download.log
+              break
             fi
-            sleep 5
+            sleep 3
           done
-          if [ "$ok" != "1" ]; then echo "DOWNLOAD_FAILED"; exit 1; fi
-          ls -la media
+          ls -la media >> media/download.log 2>&1 || true
 
       - name: Split into exact 1-minute parts
+        if: hashFiles('media/source.*') != ''
         run: |
           cd media
           src=$(ls source.* | head -1)
@@ -67,12 +79,14 @@ jobs:
           ls -la
           du -sh .
 
-      - name: Publish parts to tag for pickup
+      - name: Publish results to pickup tag
+        if: always()
         run: |
           git config user.name "media-bot"
           git config user.email "media-bot@users.noreply.github.com"
           git checkout -B media-out
-          git add -f media/part_*.mp4
-          git commit -m "media: 1-minute parts for pickup"
+          ls -la media || true
+          git add -f media/ || true
+          git commit -m "media: pickup package" || echo "nothing to commit"
           git tag -f media/raygunn
           git push -f origin refs/tags/media/raygunn
