@@ -24,63 +24,50 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Environment
-        run: |
-          mkdir -p media
-          python3 -m pip install --upgrade --quiet yt-dlp
-          yt-dlp --version
-          ffmpeg -version | head -1
-
       - name: Fetch source video from Drive
         continue-on-error: true
         run: |
+          set +e
+          exec > >(tee -a diag.txt) 2>&1
           mkdir -p media
-          : > media/fetch.log
           ID="$SOURCE_FILE_ID"
+          echo "=== fetch $(date -u) id=$ID"
 
-          check() {
-            SZ=$(stat -c%s media/source.mp4 2>/dev/null || echo 0)
-            DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 media/source.mp4 2>/dev/null || echo 0)
-            echo "   -> size=$SZ duration=$DUR" | tee -a media/fetch.log
-            [ "$SZ" -gt 5000000 ] && awk "BEGIN{exit !($DUR > 800)}"
-          }
+          python3 -m pip install --quiet gdown
+          echo "gdown installed: $?"
 
-          echo "### attempt 1: gdown" | tee -a media/fetch.log
-          python3 -m pip install --quiet gdown | tee -a media/fetch.log
           rm -f media/source.mp4
-          gdown "https://drive.google.com/uc?id=$ID" -O media/source.mp4 >> media/fetch.log 2>&1 || true
-          if check; then echo "SOURCE OK via gdown" | tee -a media/fetch.log; exit 0; fi
+          gdown "https://drive.google.com/uc?id=$ID" -O media/source.mp4
+          echo "gdown exit=$? size=$(stat -c%s media/source.mp4 2>/dev/null || echo 0)"
 
-          echo "### attempt 2: usercontent confirm" | tee -a media/fetch.log
-          rm -f media/source.mp4
-          curl -sSL -w "http=%{http_code} bytes=%{size_download}\n" --retry 3 \
-            "https://drive.usercontent.google.com/download?id=$ID&export=download&confirm=t" \
-            -o media/source.mp4 >> media/fetch.log 2>&1 || true
-          head -c 300 media/source.mp4 >> media/fetch.log 2>/dev/null || true
-          if check; then echo "SOURCE OK via usercontent" | tee -a media/fetch.log; exit 0; fi
+          if [ ! -s media/source.mp4 ] ; then
+            echo "=== curl headers"
+            curl -sIL --max-time 60 "https://drive.usercontent.google.com/download?id=$ID&export=download&confirm=t" | head -30
+            echo "=== curl download"
+            curl -sSL --max-time 900 --retry 3 -w "http=%{http_code} bytes=%{size_download}\n" \
+              "https://drive.usercontent.google.com/download?id=$ID&export=download&confirm=t" \
+              -o media/source.mp4
+            echo "curl exit=$? size=$(stat -c%s media/source.mp4 2>/dev/null || echo 0)"
+            head -c 300 media/source.mp4 2>/dev/null; echo
+          fi
 
-          echo "### attempt 3: uc export" | tee -a media/fetch.log
-          rm -f media/source.mp4
-          curl -sSL -w "http=%{http_code} bytes=%{size_download}\n" --retry 3 \
-            "https://drive.google.com/uc?export=download&id=$ID&confirm=t" \
-            -o media/source.mp4 >> media/fetch.log 2>&1 || true
-          head -c 300 media/source.mp4 >> media/fetch.log 2>/dev/null || true
-          if check; then echo "SOURCE OK via uc" | tee -a media/fetch.log; exit 0; fi
-
-          echo "DOWNLOAD FAILED" | tee -a media/fetch.log
-          ls -la media | tee -a media/fetch.log
-          exit 0
+          echo "=== probe"
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 media/source.mp4
+          ls -la media
 
       - name: Split into exact 1-minute parts
         if: always()
         run: |
+          set +e
+          exec > >(tee -a diag.txt) 2>&1
           src=""
           for f in media/source.mp4 media/source.mkv media/source.webm; do
-            if [ -f "$f" ]; then src="$f"; break; fi
+            if [ -s "$f" ]; then src="$f"; break; fi
           done
-          if [ -z "$src" ]; then echo "no source file"; exit 0; fi
-          echo "source: $src"
-          ffprobe -v error -show_entries format=duration,size -of default=nw=1 "$src" | tee media/split.log
+          if [ -z "$src" ]; then echo "no usable source"; exit 0; fi
+          dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$src")
+          echo "source=$src duration=$dur"
+          if ! awk "BEGIN{exit !($dur > 600)}"; then echo "source too short, abort split"; exit 0; fi
           ffmpeg -y -hide_banner -loglevel warning -i "$src" \
             -map 0:v:0 -map 0:a:0? \
             -vf "scale='min(1280,iw)':-2" \
@@ -88,23 +75,26 @@ jobs:
             -c:a aac -b:a 96k -ac 2 \
             -force_key_frames "expr:gte(t,n_forced*60)" \
             -f segment -segment_time 60 -reset_timestamps 1 \
-            -segment_format mp4 "media/part_%03d.mp4" >> media/split.log 2>&1 || true
-          echo "parts produced: $(ls media/part_*.mp4 2>/dev/null | wc -l)" | tee -a media/split.log
-          ffprobe -v error -show_entries format=duration -of csv=p=0 media/part_001.mp4 2>&1 | tee -a media/split.log || true
-          NPARTS=$(ls media/part_*.mp4 2>/dev/null | wc -l)
-          if [ "$NPARTS" -ge 5 ]; then rm -f "$src"; fi
-          rm -f media/source.mp4.dl.* media/*.part
-          ls -la media
+            -segment_format mp4 "media/part_%03d.mp4"
+          echo "ffmpeg exit=$?"
+          echo "parts=$(ls media/part_*.mp4 2>/dev/null | wc -l)"
+          ls -la media | head -30
           du -sh media
 
-      - name: Publish results to pickup tag
+      - name: Publish pickup package
         if: always()
         run: |
+          set +e
           git config user.name "media-bot"
           git config user.email "media-bot@users.noreply.github.com"
           git checkout -B media-out
-          ls -la media || true
-          git add -f media/part_*.mp4 media/*.log || true
-          git commit -m "media: pickup package" || echo "nothing to commit"
-          git tag -f media/raygunn
-          git push -f origin refs/tags/media/raygunn
+          ls -la
+          ls -la media 2>/dev/null | head -30
+          git add -f diag.txt
+          git add -f media/part_*.mp4 2>/dev/null
+          git status --short | head -10
+          git commit -m "media: pickup package"
+          echo "commit exit=$?"
+          git tag -f media/pickup
+          git push -f origin refs/tags/media/pickup
+          echo "push exit=$?"
