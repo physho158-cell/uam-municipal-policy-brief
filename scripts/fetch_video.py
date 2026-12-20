@@ -303,13 +303,56 @@ def probe(proxy):
     return None
 
 
+def stream_url_via_proxy(proxy):
+    """Use the proxy only for extraction, returning a direct googlevideo URL."""
+    cmd = [
+        "yt-dlp", "--no-playlist", "--no-warnings", "-g",
+        "-f", "b[height<=480]/b[height<=720]/b", "--proxy", proxy,
+        f"https://www.youtube.com/watch?v={VIDEO_ID}",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        log("   extraction timeout")
+        return None
+    if res.returncode == 0:
+        urls = [u.strip() for u in res.stdout.splitlines() if u.strip().startswith("http")]
+        return urls[0] if urls else None
+    log("   extraction failed:", (res.stderr.strip().splitlines() or [""])[-1][:180])
+    return None
+
+
+def curl_download(url, proxy):
+    tmp = OUT + ".part"
+    cmd = [
+        "curl", "-sSL", "--proxy", proxy,
+        "--retry", "10", "--retry-all-errors", "--retry-delay", "2",
+        "--connect-timeout", "20", "--max-time", "1500",
+        "-C", "-", "-o", tmp, url,
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=1600)
+    except subprocess.TimeoutExpired:
+        return 0
+    if res.returncode != 0:
+        log("   curl exit", res.returncode, (res.stderr or "").strip()[-150:])
+        return 0
+    dur = duration_of(tmp)
+    size = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+    log(f"   curl got {size} bytes, {dur:.1f}s")
+    if valid(tmp) and dur >= 1500:
+        os.replace(tmp, OUT)
+        return size
+    return 0
+
+
 def stage_proxies():
-    proxies = proxy_list()
+    proxies = proxy_list(limit=260)
     if not proxies:
         return False
     log("  probing proxies in parallel ...")
     good = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
         futures = {pool.submit(probe, p): p for p in proxies}
         for fut in concurrent.futures.as_completed(futures):
             try:
@@ -319,51 +362,31 @@ def stage_proxies():
             if res:
                 good.append(res)
                 log(f"  working proxy: {res}")
-                if len(good) >= 6:
+                if len(good) >= 10:
                     break
-    log("  usable proxies:", good)
+    log("  usable proxies:", len(good))
     if not good:
         return False
 
     for proxy in good:
-        if time_left() < 240:
+        if time_left() < 200:
+            log("  out of time budget")
             break
+        log(f"  --- trying {proxy}")
+        url = stream_url_via_proxy(proxy)
+        if not url:
+            continue
+        log("   got direct url, downloading")
+        size = curl_download(url, proxy)
+        if size:
+            log(f"  PROXY OK via {proxy} ({size} bytes)")
+            return True
         for stale in os.listdir("media"):
-            if stale.startswith("source.mp4.dl.") or stale.endswith(".part"):
+            if stale.startswith("source.mp4"):
                 try:
                     os.remove(os.path.join("media", stale))
                 except OSError:
                     pass
-        cmd = [
-            "yt-dlp", "--no-playlist", "--no-warnings",
-            "--socket-timeout", "20", "--retries", "3", "--fragment-retries", "5",
-            "-f", "b[height<=480]/b[height<=720]/b",
-            "--proxy", proxy,
-            "-o", OUT + ".dl.%(ext)s",
-            f"https://www.youtube.com/watch?v={VIDEO_ID}",
-        ]
-        log("  downloading via", proxy)
-        t0 = time.time()
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1400)
-            log("   exit", res.returncode, "in", int(time.time() - t0), "s")
-            if res.returncode != 0:
-                log("   stderr:", res.stderr.strip().splitlines()[-1][:250] if res.stderr.strip() else "")
-        except subprocess.TimeoutExpired:
-            log("   timeout")
-        for cand in sorted(os.listdir("media")):
-            if not cand.startswith("source.mp4.dl."):
-                continue
-            path = os.path.join("media", cand)
-            dur = duration_of(path)
-            size = os.path.getsize(path)
-            log(f"   candidate {cand}: {size} bytes, {dur:.1f}s")
-            if valid(path) and dur >= 1500:
-                os.replace(path, OUT)
-                log(f"  PROXY OK via {proxy} ({size} bytes, {dur:.1f}s)")
-                return True
-            os.remove(path)
-        log("   this proxy did not give a complete file, trying next")
     return False
 
 
