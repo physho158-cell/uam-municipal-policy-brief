@@ -1,0 +1,78 @@
+name: split-video
+
+on:
+  push:
+    paths:
+      - '.github/workflows/split-video.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: split-video
+  cancel-in-progress: true
+
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install yt-dlp
+        run: |
+          python3 -m pip install --upgrade --quiet yt-dlp
+          yt-dlp --version
+          ffmpeg -version | head -1
+
+      - name: Download source video (with client fallbacks)
+        run: |
+          mkdir -p media
+          URL="https://www.youtube.com/watch?v=VhU8FDwmXJE"
+          FMT="bv*[height<=480]+ba/b[height<=480]/bv*+ba/b"
+          ok=0
+          for ARGS in \
+            "" \
+            "--extractor-args youtube:player_client=default,tv,web_safari" \
+            "--extractor-args youtube:player_client=android_vr" \
+            "--extractor-args youtube:player_client=mweb" \
+            "--extractor-args youtube:player_client=ios" ; do
+            echo "=== trying: $ARGS ==="
+            if yt-dlp --no-playlist --no-warnings -f "$FMT" --merge-output-format mp4 \
+                 -o "media/source.%(ext)s" $ARGS "$URL" ; then
+              ok=1; break
+            fi
+            sleep 5
+          done
+          if [ "$ok" != "1" ]; then echo "DOWNLOAD_FAILED"; exit 1; fi
+          ls -la media
+
+      - name: Split into exact 1-minute parts
+        run: |
+          cd media
+          src=$(ls source.* | head -1)
+          echo "source: $src"
+          ffmpeg -y -hide_banner -loglevel warning -i "$src" \
+            -map 0:v:0 -map 0:a:0 \
+            -c:v libx264 -preset veryfast -crf 30 -pix_fmt yuv420p \
+            -c:a aac -b:a 96k -ac 2 \
+            -force_key_frames "expr:gte(t,n_forced*60)" \
+            -f segment -segment_time 60 -reset_timestamps 1 \
+            -segment_format mp4 "part_%03d.mp4"
+          rm -f "$src"
+          ls -la
+          du -sh .
+
+      - name: Publish parts to tag for pickup
+        run: |
+          git config user.name "media-bot"
+          git config user.email "media-bot@users.noreply.github.com"
+          git checkout -B media-out
+          git add -f media/part_*.mp4
+          git commit -m "media: 1-minute parts for pickup"
+          git tag -f media/raygunn
+          git push -f origin refs/tags/media/raygunn
