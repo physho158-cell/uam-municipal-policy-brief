@@ -35,23 +35,41 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p media
+          : > media/fetch.log
           ID="$SOURCE_FILE_ID"
-          for URL in \
+
+          check() {
+            SZ=$(stat -c%s media/source.mp4 2>/dev/null || echo 0)
+            DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 media/source.mp4 2>/dev/null || echo 0)
+            echo "   -> size=$SZ duration=$DUR" | tee -a media/fetch.log
+            [ "$SZ" -gt 5000000 ] && awk "BEGIN{exit !($DUR > 800)}"
+          }
+
+          echo "### attempt 1: gdown" | tee -a media/fetch.log
+          python3 -m pip install --quiet gdown | tee -a media/fetch.log
+          rm -f media/source.mp4
+          gdown "https://drive.google.com/uc?id=$ID" -O media/source.mp4 >> media/fetch.log 2>&1 || true
+          if check; then echo "SOURCE OK via gdown" | tee -a media/fetch.log; exit 0; fi
+
+          echo "### attempt 2: usercontent confirm" | tee -a media/fetch.log
+          rm -f media/source.mp4
+          curl -sSL -w "http=%{http_code} bytes=%{size_download}\n" --retry 3 \
             "https://drive.usercontent.google.com/download?id=$ID&export=download&confirm=t" \
-            "https://drive.google.com/uc?export=download&id=$ID&confirm=t" ; do
-            echo "trying $URL"
-            rm -f media/source.mp4
-            if curl -sSL --retry 5 --retry-all-errors --max-time 900 -o media/source.mp4 "$URL"; then
-              SZ=$(stat -c%s media/source.mp4 2>/dev/null || echo 0)
-              DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 media/source.mp4 2>/dev/null || echo 0)
-              echo "size=$SZ duration=$DUR"
-              if [ "$SZ" -gt 5000000 ] && awk "BEGIN{exit !($DUR > 900)}"; then
-                echo "SOURCE OK"; break
-              fi
-            fi
-          done
-          ls -la media
-          ffprobe -v error -show_entries format=duration,size -of default=nw=1 media/source.mp4 || true
+            -o media/source.mp4 >> media/fetch.log 2>&1 || true
+          head -c 300 media/source.mp4 >> media/fetch.log 2>/dev/null || true
+          if check; then echo "SOURCE OK via usercontent" | tee -a media/fetch.log; exit 0; fi
+
+          echo "### attempt 3: uc export" | tee -a media/fetch.log
+          rm -f media/source.mp4
+          curl -sSL -w "http=%{http_code} bytes=%{size_download}\n" --retry 3 \
+            "https://drive.google.com/uc?export=download&id=$ID&confirm=t" \
+            -o media/source.mp4 >> media/fetch.log 2>&1 || true
+          head -c 300 media/source.mp4 >> media/fetch.log 2>/dev/null || true
+          if check; then echo "SOURCE OK via uc" | tee -a media/fetch.log; exit 0; fi
+
+          echo "DOWNLOAD FAILED" | tee -a media/fetch.log
+          ls -la media | tee -a media/fetch.log
+          exit 0
 
       - name: Split into exact 1-minute parts
         if: always()
